@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Snake</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px;
+    font-family: system-ui, sans-serif; background: #0f1115; color: #e6e6e6;
+  }
+  h1 { margin: 0; font-weight: 600; letter-spacing: 1px; }
+  #score { font-size: 18px; opacity: 0.85; }
+  #highscore { font-size: 14px; opacity: 0.7; color: #fbbf24; margin-top: -8px; }
+  #board {
+    background: #161a22; border: 2px solid #2a2f3a; border-radius: 8px;
+    display: block; image-rendering: pixelated;
+    touch-action: none;          /* 防止滑動時頁面捲動 / 縮放 */
+  }
+  #hint { font-size: 13px; opacity: 0.6; }
+  #status { font-size: 15px; font-weight: 600; min-height: 20px; letter-spacing: 1px; }
+  #legend {
+    display: flex; flex-wrap: wrap; gap: 4px 14px; justify-content: center;
+    font-size: 12px; opacity: 0.75; max-width: 440px;
+  }
+  #legend span { display: inline-flex; align-items: center; gap: 5px; }
+  #legend i {
+    width: 11px; height: 11px; border-radius: 2px; display: inline-block;
+    border: 1px solid rgba(255,255,255,0.2);
+  }
+  #legend i.rb { background: linear-gradient(90deg,#f00,#ff0,#0f0,#0ff,#00f,#f0f); }
+  #overlay {
+    position: fixed; inset: 0; display: none; align-items: center;
+    justify-content: center; flex-direction: column; gap: 12px;
+    background: rgba(0,0,0,0.6); text-align: center;
+  }
+  #overlay.show { display: flex; }
+  button {
+    padding: 10px 20px; font-size: 15px; border: none; border-radius: 6px;
+    background: #4ade80; color: #0f1115; cursor: pointer; font-weight: 600;
+  }
+</style>
+</head>
+<body>
+  <h1>SNAKE</h1>
+  <div id="score">Score: 0</div>
+  <div id="highscore">🏆 Best: 0</div>
+  <div id="status">&nbsp;</div>
+  <canvas id="board"></canvas>
+  <div id="legend">
+    <span><i style="background:#ef4444"></i>普通 +1</span>
+    <span><i style="background:#fbbf24"></i>加長 +2</span>
+    <span><i style="background:#f97316"></i>加速</span>
+    <span><i style="background:#3b82f6"></i>減速</span>
+    <span><i style="background:#ffffff"></i>無敵</span>
+    <span><i class="rb"></i>變異彩虹</span>
+  </div>
+  <div id="hint">Enter to start &middot; Arrow keys / WASD to move &middot; Space to pause<br>📱 手機：點一下開始 &middot; 上下左右滑動控制方向</div>
+
+  <div id="overlay">
+    <h2 id="overlay-msg">Game Over</h2>
+    <div id="overlay-score"></div>
+    <button id="restart">Play again</button>
+  </div>
+
+<script>
+const COLS = 20, ROWS = 20, CELL = 20;
+
+// ---- DOM ----
+const canvas = document.getElementById('board');
+const ctx = canvas.getContext('2d');
+canvas.width = COLS * CELL;
+canvas.height = ROWS * CELL;
+const scoreEl      = document.getElementById('score');
+const highEl       = document.getElementById('highscore');
+const statusEl     = document.getElementById('status');
+const overlay      = document.getElementById('overlay');
+const overlayMsg   = document.getElementById('overlay-msg');
+const overlayScore = document.getElementById('overlay-score');
+const restartBtn   = document.getElementById('restart');
+
+// ---- config ----
+const FOOD_COUNT = 2;        // 場上同時存在的食物數
+const SUPER_GROW = 2;        // 加長食物多長的節數
+const MUTANT_TICKS = 80;     // 彩虹身體持續 ticks
+const SPEED_TICKS = 60, SLOW_TICKS = 80, INVINCIBLE_TICKS = 90;
+const FAST_FACTOR = 0.5, SLOW_FACTOR = 1.8;   // 加速/減速的間隔倍率
+const LEVEL_SCORE = 10;      // 每 N 分升一級
+const OBSTACLES_PER_LEVEL = 4;
+const levelBaseMs = n => Math.max(60, 130 - (n - 1) * 12);  // 每級更快
+const HS_KEY = 'snakeHighScore';
+
+// 食物類型：值 = 出現權重（顏色/圖示畫在 draw 裡）
+const FOOD_TYPES = { normal: 38, super: 16, mutant: 10, speed: 12, slow: 12, invincible: 12 };
+// 非普通食物的 [顏色, 圖示]
+const FOOD_GLYPH = { super: ['#fbbf24', '★'], speed: ['#f97316', '»'], slow: ['#3b82f6', '«'], invincible: ['#ffffff', '◆'] };
+
+// 四方向向量 + 鍵位對應
+const DIRS = { up: {x:0,y:-1}, down: {x:0,y:1}, left: {x:-1,y:0}, right: {x:1,y:0} };
+const KEY_DIR = {
+  arrowup: DIRS.up,    w: DIRS.up,    arrowdown: DIRS.down,  s: DIRS.down,
+  arrowleft: DIRS.left, a: DIRS.left, arrowright: DIRS.right, d: DIRS.right,
+};
+
+// ---- state ----
+let highScore = parseInt(localStorage.getItem(HS_KEY), 10) || 0;
+let snake, dir, nextDir, foods, score, alive, paused, tickMs, loop, grow, rainbow, frame, started;
+let spTicks, spFactor, invTicks;   // 加減速計時器 / 其倍率 / 無敵計時器
+let level, obstacles;
+
+// ---- helpers ----
+function pickType() {
+  const total = Object.values(FOOD_TYPES).reduce((a, w) => a + w, 0);
+  let r = Math.random() * total;
+  for (const [key, w] of Object.entries(FOOD_TYPES)) if ((r -= w) < 0) return key;
+  return 'normal';
+}
+
+function cellFree(x, y) {
+  return !snake.some(s => s.x === x && s.y === y) &&
+         !foods.some(f => f.x === x && f.y === y) &&
+         !obstacles.some(o => o.x === x && o.y === y);
+}
+
+function addObstacles(count) {
+  const head = snake[0];
+  let tries = 0;
+  while (count > 0 && tries++ < 500) {
+    const x = Math.floor(Math.random() * COLS);
+    const y = Math.floor(Math.random() * ROWS);
+    // 避開蛇頭周圍 3x3，且不與既有物件重疊
+    if (Math.abs(x - head.x) <= 2 && Math.abs(y - head.y) <= 2) continue;
+    if (!cellFree(x, y)) continue;
+    obstacles.push({ x, y });
+    count--;
+  }
+}
+
+function addFood() {
+  while (true) {
+    const f = { x: Math.floor(Math.random() * COLS), y: Math.floor(Math.random() * ROWS) };
+    if (cellFree(f.x, f.y)) { f.type = pickType(); foods.push(f); return; }
+  }
+}
+
+function applyInterval() {
+  clearInterval(loop);
+  loop = setInterval(tick, Math.max(40, Math.round(tickMs * spFactor)));
+}
+
+function levelUp(n) {
+  level = n;
+  tickMs = levelBaseMs(n);
+  addObstacles(OBSTACLES_PER_LEVEL);
+  if (started) applyInterval();
+  updateScore();
+}
+
+function updateScore() { scoreEl.textContent = 'Lv ' + level + '  ·  Score: ' + score; }
+function renderHigh()  { highEl.textContent = '🏆 Best: ' + highScore; }
+
+function updateStatus() {
+  const parts = [];
+  if (spTicks > 0) parts.push(spFactor < 1 ? '⚡ FAST' : '🐌 SLOW');
+  if (invTicks > 0) parts.push('🛡 INVINCIBLE');
+  if (rainbow > 0) parts.push('🌈 RAINBOW');
+  statusEl.innerHTML = parts.length ? parts.join('&nbsp;&nbsp;&nbsp;') : '&nbsp;';
+}
+
+// 改變方向（擋掉 180 度反向），鍵盤與觸控共用
+function turn(m) {
+  if (m.x === -dir.x && m.y === -dir.y) return;
+  nextDir = m;
+}
+
+// Enter / 點擊 / 按鈕共用：開始或結束後重來
+function startOrRestart() {
+  if (!started) start();
+  else if (!alive) { reset(); start(); }
+}
+
+// ---- lifecycle ----
+function reset() {
+  snake = [{x:10,y:10}, {x:9,y:10}, {x:8,y:10}];
+  dir = DIRS.right;
+  nextDir = dir;
+  score = 0; level = 1; tickMs = levelBaseMs(1);
+  alive = true; paused = false; started = false;
+  grow = 0; rainbow = 0; frame = 0;
+  spTicks = 0; spFactor = 1; invTicks = 0;
+  obstacles = [];
+  foods = [];
+  while (foods.length < FOOD_COUNT) addFood();
+  updateScore();
+  statusEl.innerHTML = '&nbsp;';
+  clearInterval(loop);
+  overlayMsg.textContent = 'SNAKE';
+  overlayScore.textContent = 'Press Enter to start';
+  restartBtn.textContent = 'Start';
+  overlay.classList.add('show');
+  draw();
+}
+
+function start() {
+  if (started || !alive) return;
+  started = true;
+  overlay.classList.remove('show');
+  applyInterval();
+}
+
+function gameOver() {
+  alive = false;
+  clearInterval(loop);
+  const newRecord = score > highScore;
+  if (newRecord) {
+    highScore = score;
+    localStorage.setItem(HS_KEY, highScore);
+    renderHigh();
+  }
+  overlayMsg.textContent = newRecord ? '🎉 新高分！' : 'Game Over';
+  overlayScore.textContent = newRecord
+    ? 'Score: ' + score + '（新紀錄！）— press Enter to play again'
+    : 'Score: ' + score + '  ·  🏆 Best: ' + highScore + ' — press Enter to play again';
+  restartBtn.textContent = 'Play again';
+  overlay.classList.add('show');
+}
+
+function tick() {
+  if (paused || !alive) return;
+  frame++;
+  if (rainbow > 0) rainbow--;
+  if (invTicks > 0) invTicks--;
+  if (spTicks > 0 && --spTicks === 0) { spFactor = 1; applyInterval(); }
+  dir = nextDir;
+  const head = {
+    x: (snake[0].x + dir.x + COLS) % COLS,   // 穿牆
+    y: (snake[0].y + dir.y + ROWS) % ROWS,
+  };
+
+  // 撞自己 / 障礙物即死，無敵時除外
+  if (invTicks === 0 &&
+      (snake.some(s => s.x === head.x && s.y === head.y) ||
+       obstacles.some(o => o.x === head.x && o.y === head.y))) {
+    return gameOver();
+  }
+
+  snake.unshift(head);
+  const eaten = foods.findIndex(f => f.x === head.x && f.y === head.y);
+  if (eaten !== -1) {
+    eatFood(foods[eaten]);
+    foods.splice(eaten, 1);
+    addFood();
+  }
+  if (grow > 0) grow--; else snake.pop();
+  updateStatus();
+  draw();
+}
+
+function eatFood(f) {
+  const gain = f.type === 'super' ? SUPER_GROW : 1;
+  score += gain;
+  grow += gain;
+  updateScore();
+
+  switch (f.type) {
+    case 'mutant':     rainbow = MUTANT_TICKS; break;
+    case 'speed':      spFactor = FAST_FACTOR; spTicks = SPEED_TICKS; applyInterval(); break;
+    case 'slow':       spFactor = SLOW_FACTOR; spTicks = SLOW_TICKS; applyInterval(); break;
+    case 'invincible': invTicks = INVINCIBLE_TICKS; break;
+  }
+
+  // 每 LEVEL_SCORE 分升級 → 更快 + 更多障礙
+  const newLevel = Math.floor(score / LEVEL_SCORE) + 1;
+  if (newLevel > level) levelUp(newLevel);
+}
+
+// ---- render ----
+function draw() {
+  ctx.fillStyle = '#161a22';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.fillStyle = '#4b5563';
+  obstacles.forEach(o => ctx.fillRect(o.x * CELL, o.y * CELL, CELL, CELL));
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  foods.forEach(f => {
+    const cx = f.x * CELL + CELL / 2, cy = f.y * CELL + CELL / 2;
+    if (f.type === 'mutant') {                    // 旋轉變色方塊
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(Math.PI / 4);
+      ctx.fillStyle = `hsl(${(frame * 12) % 360}, 90%, 60%)`;
+      const s = CELL - 6;
+      ctx.fillRect(-s / 2, -s / 2, s, s);
+      ctx.restore();
+    } else if (FOOD_GLYPH[f.type]) {              // 圓形 + 圖示
+      const [color, ch] = FOOD_GLYPH[f.type];
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(cx, cy, CELL / 2 - 1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0f1115';
+      ctx.font = '700 12px system-ui, sans-serif';
+      ctx.fillText(ch, cx, cy + 1);
+    } else {                                       // normal：紅色方塊
+      ctx.fillStyle = '#ef4444';
+      ctx.fillRect(f.x * CELL + 2, f.y * CELL + 2, CELL - 4, CELL - 4);
+    }
+  });
+
+  const blink = invTicks > 0 && Math.floor(frame / 2) % 2 === 0;  // 無敵閃爍
+  snake.forEach((s, i) => {
+    if (rainbow > 0) ctx.fillStyle = `hsl(${(i * 18 + frame * 25) % 360}, 95%, ${i === 0 ? 65 : 55}%)`;
+    else if (blink)  ctx.fillStyle = '#e5e7eb';
+    else             ctx.fillStyle = i === 0 ? '#4ade80' : '#22c55e';
+    ctx.fillRect(s.x * CELL + 1, s.y * CELL + 1, CELL - 2, CELL - 2);
+  });
+
+  if (paused && alive) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#e6e6e6';
+    ctx.font = '600 28px system-ui, sans-serif';
+    ctx.fillText('PAUSED', canvas.width / 2, canvas.height / 2 - 12);
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillText('Press Space to resume', canvas.width / 2, canvas.height / 2 + 18);
+  }
+}
+
+// ---- input ----
+document.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'enter') { e.preventDefault(); startOrRestart(); return; }
+  if (!started) return;
+  if (k === ' ') { e.preventDefault(); if (alive) { paused = !paused; draw(); } return; }
+  const m = KEY_DIR[k];
+  if (!m) return;
+  e.preventDefault();
+  turn(m);
+});
+
+restartBtn.addEventListener('click', startOrRestart);
+
+// 手機觸控：滑動控制方向，點擊（位移 < SWIPE_MIN）等同 Enter
+const SWIPE_MIN = 24;
+let touchStartX = 0, touchStartY = 0;
+canvas.addEventListener('touchstart', e => {
+  touchStartX = e.changedTouches[0].clientX;
+  touchStartY = e.changedTouches[0].clientY;
+}, { passive: true });
+canvas.addEventListener('touchmove', e => {
+  if (started && alive) e.preventDefault();   // 遊戲中阻止頁面捲動
+}, { passive: false });
+canvas.addEventListener('touchend', e => {
+  const dx = e.changedTouches[0].clientX - touchStartX;
+  const dy = e.changedTouches[0].clientY - touchStartY;
+  const absX = Math.abs(dx), absY = Math.abs(dy);
+  if (absX < SWIPE_MIN && absY < SWIPE_MIN) { startOrRestart(); return; }
+  if (!started || !alive) return;
+  if (absX > absY) turn(dx > 0 ? DIRS.right : DIRS.left);   // 左右
+  else             turn(dy > 0 ? DIRS.down : DIRS.up);      // 上下（上滑=向上）
+}, { passive: true });
+
+renderHigh();
+reset();
+</script>
+</body>
+</html>
